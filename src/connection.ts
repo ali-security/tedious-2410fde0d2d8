@@ -3417,7 +3417,14 @@ Connection.prototype.STATE = {
         const handler = new Login7TokenHandler(this);
         const tokenStreamParser = this.createTokenStreamParser(message, handler);
 
-        await once(tokenStreamParser, 'end');
+        try {
+          await once(tokenStreamParser, 'end');
+        } catch (err: any) {
+          // A token parse failure leaves the connection at an undefined
+          // position in the TDS stream - treat it like a socket error
+          // instead of the process dying on an unhandled rejection.
+          return this.socketError(err);
+        }
 
         if (handler.loginAckReceived) {
           if (handler.routingData) {
@@ -3468,7 +3475,14 @@ Connection.prototype.STATE = {
           const handler = new Login7TokenHandler(this);
           const tokenStreamParser = this.createTokenStreamParser(message, handler);
 
-          await once(tokenStreamParser, 'end');
+          try {
+            await once(tokenStreamParser, 'end');
+          } catch (err: any) {
+            // A token parse failure leaves the connection at an undefined
+            // position in the TDS stream - treat it like a socket error
+            // instead of the process dying on an unhandled rejection.
+            return this.socketError(err);
+          }
 
           if (handler.loginAckReceived) {
             if (handler.routingData) {
@@ -3535,7 +3549,14 @@ Connection.prototype.STATE = {
 
         const handler = new Login7TokenHandler(this);
         const tokenStreamParser = this.createTokenStreamParser(message, handler);
-        await once(tokenStreamParser, 'end');
+        try {
+          await once(tokenStreamParser, 'end');
+        } catch (err: any) {
+          // A token parse failure leaves the connection at an undefined
+          // position in the TDS stream - treat it like a socket error
+          // instead of the process dying on an unhandled rejection.
+          return this.socketError(err);
+        }
         if (handler.loginAckReceived) {
           if (handler.routingData) {
             this.routingData = handler.routingData;
@@ -3652,7 +3673,14 @@ Connection.prototype.STATE = {
           return this.socketError(err);
         }
         const tokenStreamParser = this.createTokenStreamParser(message, new InitialSqlTokenHandler(this));
-        await once(tokenStreamParser, 'end');
+        try {
+          await once(tokenStreamParser, 'end');
+        } catch (err: any) {
+          // A token parse failure leaves the connection at an undefined
+          // position in the TDS stream - treat it like a socket error
+          // instead of the process dying on an unhandled rejection.
+          return this.socketError(err);
+        }
 
         this.transitionTo(this.STATE.LOGGED_IN);
         this.processedInitialSql();
@@ -3704,6 +3732,12 @@ Connection.prototype.STATE = {
         // need to ensure the next message is handled by the
         // `SENT_ATTENTION` state.
         if (this.request?.canceled && this.cancelTimer) {
+          // A token parse failure while draining the current message is
+          // treated like a socket error (see `onParserError` below).
+          tokenStreamParser.on('error', (err: Error) => {
+            this.socketError(err);
+          });
+
           return this.transitionTo(this.STATE.SENT_ATTENTION);
         }
 
@@ -3740,7 +3774,26 @@ Connection.prototype.STATE = {
           this.transitionTo(this.STATE.SENT_ATTENTION);
         };
 
+        // A token parse failure leaves the connection at an undefined
+        // position in the TDS stream, so it cannot be recovered at the
+        // request level - treat it like a socket error. Without a listener
+        // here, a parse failure would surface as an unhandled `'error'`
+        // event on the parser and crash the process.
+        const onParserError = (err: Error) => {
+          // The request is about to fail through the socket error path, so
+          // detach its listeners first: a late `cancel()` must not write an
+          // attention packet to the destroyed socket.
+          this.request?.removeListener('cancel', this._cancelAfterRequestSent);
+          this.request?.removeListener('cancel', onCancel);
+          this.request?.removeListener('pause', onPause);
+          this.request?.removeListener('resume', onResume);
+
+          this.socketError(err);
+        };
+
         const onEndOfMessage = () => {
+          tokenStreamParser.removeListener('error', onParserError);
+
           this.request?.removeListener('cancel', this._cancelAfterRequestSent);
           this.request?.removeListener('cancel', onCancel);
           this.request?.removeListener('pause', onPause);
@@ -3756,6 +3809,7 @@ Connection.prototype.STATE = {
         };
 
         tokenStreamParser.once('end', onEndOfMessage);
+        tokenStreamParser.on('error', onParserError);
         this.request?.once('cancel', onCancel);
       })();
 
@@ -3787,7 +3841,15 @@ Connection.prototype.STATE = {
         const handler = new AttentionTokenHandler(this, this.request!);
         const tokenStreamParser = this.createTokenStreamParser(message, handler);
 
-        await once(tokenStreamParser, 'end');
+        try {
+          await once(tokenStreamParser, 'end');
+        } catch (err: any) {
+          // A token parse failure in the attention response rejects the
+          // `once()`. Treat it like a socket error - the request fails with
+          // the parse error and the connection is closed - instead of the
+          // process dying on an unhandled rejection.
+          return this.socketError(err);
+        }
         // 3.2.5.7 Sent Attention State
         // Discard any data contained in the response, until we receive the attention response
         if (handler.attentionReceived) {
